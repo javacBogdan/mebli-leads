@@ -1,0 +1,10 @@
+.env
+node_modules/
+dist/
+*.exe
+.data/
+output/
+frontend/.vite/
+coverage/
+.playwright-cli/
+*.tsbuildinfo

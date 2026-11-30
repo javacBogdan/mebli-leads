@@ -1,0 +1,790 @@
+openapi: 3.1.0
+info:
+  title: Mebli Leads API
+  version: 1.0.0
+  description: >-
+    Single-workshop API. All money is integer UAH kopecks, dimensions are integer
+    millimetres, percentage settings are basis points (3000 = 30%). Sessions are
+    HttpOnly cookies. Mutating browser requests must have the configured Origin.
+    Order and settings writes use optimistic versions and return 409 on conflicts.
+servers:
+  - url: /api/v1
+security:
+  - session: []
+paths:
+  /health:
+    get:
+      security: []
+      summary: Database readiness
+      responses:
+        "200": { description: Ready }
+        "503": { $ref: "#/components/responses/Error" }
+  /auth/login:
+    post:
+      security: []
+      summary: Log in; sets mebli_session cookie for seven days
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        "200":
+          {
+            description: Signed in,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/User" } },
+              },
+          }
+        "401": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+  /auth/me:
+    get:
+      summary: Current staff member
+      responses:
+        "200":
+          {
+            description: User,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/User" } },
+              },
+          }
+        "401": { $ref: "#/components/responses/Error" }
+  /auth/logout:
+    post:
+      summary: Revoke current session
+      responses:
+        "200": { description: Logged out }
+  /public/config:
+    get:
+      security: []
+      summary: Public workshop name and contact details only
+      responses:
+        "200":
+          description: Public configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workshop: { type: string }
+                  phone: { type: string }
+                  email: { type: string }
+                  address: { type: string }
+  /public/estimate:
+    post:
+      security: []
+      summary: Approximate range without storing a lead or exposing costs
+      requestBody:
+        required: true
+        content:
+          {
+            application/json:
+              { schema: { $ref: "#/components/schemas/Brief" } },
+          }
+      responses:
+        "200":
+          {
+            description: supported=false for dimensions outside templates,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Estimate" } },
+              },
+          }
+        "422": { $ref: "#/components/responses/Error" }
+  /public/leads:
+    post:
+      security: []
+      summary: Create lead and optional photos; requestId makes retries idempotent
+      description: >-
+        JSON or multipart. Multipart payload is a JSON-encoded LeadInput string;
+        photos is repeated up to five times, JPEG/PNG/WebP, max 10 MiB each.
+        Receipt includes only number and estimate. Missing prices and unsupported
+        geometry still save the lead with supported=false. Retrying the same
+        requestId returns the original receipt, without adding photos again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            { schema: { $ref: "#/components/schemas/LeadInput" } }
+          multipart/form-data:
+            schema:
+              type: object
+              required: [payload]
+              properties:
+                payload: { type: string, description: JSON-encoded LeadInput }
+                photos:
+                  {
+                    type: array,
+                    maxItems: 5,
+                    items: { type: string, format: binary },
+                  }
+      responses:
+        "201":
+          {
+            description: Created,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Receipt" } },
+              },
+          }
+        "200":
+          {
+            description: Idempotent replay,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Receipt" } },
+              },
+          }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+  /catalog:
+    get:
+      summary: Staff price catalogue, formulas and templates; Telegram chat is redacted
+      responses:
+        "200":
+          {
+            description: Catalogue,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Settings" } },
+              },
+          }
+  /orders:
+    get:
+      summary: Latest 1000 workshop orders, descending by number
+      responses:
+        "200":
+          {
+            description: Orders,
+            content:
+              {
+                application/json:
+                  {
+                    schema:
+                      {
+                        type: array,
+                        items: { $ref: "#/components/schemas/Order" },
+                      },
+                  },
+              },
+          }
+    post:
+      summary: Staff manually creates a lead and becomes its assignee
+      description: Accepts the same JSON or multipart body as /public/leads; returns a full Order.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            { schema: { $ref: "#/components/schemas/LeadInput" } }
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                payload: { type: string }
+                photos:
+                  {
+                    type: array,
+                    maxItems: 5,
+                    items: { type: string, format: binary },
+                  }
+      responses:
+        "201":
+          {
+            description: Created,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Order" } },
+              },
+          }
+        "200": { description: Existing idempotent order }
+  /orders/{id}:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      summary: Read order
+      responses:
+        "200":
+          {
+            description: Order,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Order" } },
+              },
+          }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      summary: Update client, brief, assignee and status with version checking
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, name, phone, status, brief, assignee, email]
+              properties:
+                version: { type: integer }
+                name: { type: string }
+                phone: { type: string }
+                email: { type: string }
+                assignee:
+                  { type: string, description: Active staff ID or empty string }
+                status: { $ref: "#/components/schemas/Status" }
+                brief: { $ref: "#/components/schemas/Brief" }
+      responses:
+        "200":
+          {
+            description: Updated,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Order" } },
+              },
+          }
+        "409": { $ref: "#/components/responses/Error" }
+  /orders/{id}/photos:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    post:
+      summary: Attach photos up to five per order in total
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                photos:
+                  {
+                    type: array,
+                    maxItems: 5,
+                    items: { type: string, format: binary },
+                  }
+      responses:
+        "200":
+          {
+            description: Updated,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Order" } },
+              },
+          }
+        "400": { $ref: "#/components/responses/Error" }
+  /photos/{id}:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      summary: Authenticated image download
+      responses:
+        "200": { description: "JPEG, PNG or WebP image" }
+        "404": { $ref: "#/components/responses/Error" }
+  /calculate:
+    post:
+      summary: Recalculate one variant using current settings, without saving
+      requestBody:
+        required: true
+        content:
+          {
+            application/json:
+              { schema: { $ref: "#/components/schemas/VariantInput" } },
+          }
+      responses:
+        "200":
+          {
+            description: Calculation,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Calculation" } },
+              },
+          }
+        "422": { $ref: "#/components/responses/Error" }
+  /orders/{id}/revisions:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      summary: Immutable saved calculations, latest first
+      responses:
+        "200":
+          {
+            description: Revisions,
+            content:
+              {
+                application/json:
+                  {
+                    schema:
+                      {
+                        type: array,
+                        items: { $ref: "#/components/schemas/Revision" },
+                      },
+                  },
+              },
+          }
+    post:
+      summary: Recalculate and atomically save variants, terms, settings snapshot and history
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version, variants, terms]
+              properties:
+                version: { type: integer }
+                variants:
+                  {
+                    type: array,
+                    minItems: 1,
+                    maxItems: 3,
+                    items: { $ref: "#/components/schemas/VariantInput" },
+                  }
+                terms: { $ref: "#/components/schemas/Terms" }
+      responses:
+        "201":
+          description: New immutable version
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  order: { $ref: "#/components/schemas/Order" }
+                  revision: { $ref: "#/components/schemas/Revision" }
+        "409": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+  /revisions/{id}/preview:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      summary: Customer-facing HTML using snapshot and embedded font, without internal costs
+      responses:
+        "200":
+          {
+            description: HTML,
+            content: { text/html: { schema: { type: string } } },
+          }
+  /revisions/{id}/pdf:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    get:
+      summary: Download cached PDF of the saved revision; retries generation after a failure
+      responses:
+        "200":
+          {
+            description: PDF attachment,
+            content:
+              { application/pdf: { schema: { type: string, format: binary } } },
+          }
+        "503": { $ref: "#/components/responses/Error" }
+  /settings:
+    get:
+      summary: Owner only; settings and whether a server-side Telegram token exists
+      responses:
+        "200":
+          description: Settings envelope
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settings: { $ref: "#/components/schemas/Settings" }
+                  telegramConfigured: { type: boolean }
+        "403": { $ref: "#/components/responses/Error" }
+    put:
+      summary: Owner only; replace settings using optimistic version checking
+      requestBody:
+        required: true
+        content:
+          {
+            application/json:
+              { schema: { $ref: "#/components/schemas/Settings" } },
+          }
+      responses:
+        "200":
+          {
+            description: Saved settings with new version,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/Settings" } },
+              },
+          }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /staff:
+    get:
+      summary: List workshop staff, excluding passwords
+      responses:
+        "200":
+          {
+            description: Staff,
+            content:
+              {
+                application/json:
+                  {
+                    schema:
+                      {
+                        type: array,
+                        items: { $ref: "#/components/schemas/User" },
+                      },
+                  },
+              },
+          }
+    post:
+      summary: Owner creates manager (no public signup)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string, maxLength: 120 }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 12, maxLength: 72 }
+      responses:
+        "201":
+          {
+            description: Manager created,
+            content:
+              {
+                application/json:
+                  { schema: { $ref: "#/components/schemas/User" } },
+              },
+          }
+        "403": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /staff/{id}:
+    parameters: [{ $ref: "#/components/parameters/ID" }]
+    patch:
+      summary: Owner enables/disables manager or resets password; revokes all manager sessions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [active]
+              properties:
+                active: { type: boolean }
+                password:
+                  {
+                    type: string,
+                    description: Empty preserves password; otherwise 12 to 72 bytes,
+                  }
+      responses:
+        "200": { description: Access updated }
+        "400": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
+  /notifications:
+    get:
+      summary: Owner only; pending and exhausted Telegram jobs
+      responses:
+        "200":
+          description: Queue state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  configured: { type: boolean }
+                  pending: { type: integer }
+                  failed: { type: integer }
+components:
+  securitySchemes:
+    session: { type: apiKey, in: cookie, name: mebli_session }
+  parameters:
+    ID: { name: id, in: path, required: true, schema: { type: string } }
+  responses:
+    Error:
+      description: Error (machine code in error field)
+      content:
+        application/json:
+          schema:
+            {
+              type: object,
+              required: [error],
+              properties: { error: { type: string } },
+            }
+  schemas:
+    User:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        email: { type: string }
+        role: { type: string, enum: [owner, manager] }
+        active: { type: boolean }
+    Status:
+      {
+        type: string,
+        enum:
+          [new, clarification, calculation, proposal, sent, approved, declined],
+      }
+    Brief:
+      type: object
+      required: [kind, width, height, depth, tier]
+      properties:
+        kind: { type: string, enum: [kitchen, wardrobe] }
+        layout: { type: string, enum: [straight, l] }
+        width: { type: integer }
+        side: { type: integer }
+        height: { type: integer }
+        depth: { type: integer }
+        upper: { type: boolean }
+        tall: { type: integer }
+        drawers: { type: integer }
+        shelves: { type: integer }
+        doorType: { type: string, enum: [hinged, sliding] }
+        tier: { type: string, enum: [economy, standard, premium] }
+        budgetCents:
+          {
+            type: integer,
+            minimum: 0,
+            description: "Stored preference, never a pricing input",
+          }
+        notes: { type: string, maxLength: 4000 }
+    LeadInput:
+      type: object
+      required: [name, phone, language, brief, requestId]
+      properties:
+        name: { type: string, maxLength: 120 }
+        phone: { type: string, minLength: 7, maxLength: 30 }
+        email: { type: string }
+        language: { type: string, enum: [uk, ru] }
+        requestId: { type: string, minLength: 16, maxLength: 100 }
+        brief: { $ref: "#/components/schemas/Brief" }
+    Estimate:
+      type: object
+      properties:
+        supported: { type: boolean }
+        minCents: { type: integer }
+        maxCents: { type: integer }
+        assumptions: { type: array, items: { type: string } }
+        assumptionsRU: { type: array, items: { type: string } }
+    Receipt:
+      type: object
+      properties:
+        number: { type: integer }
+        estimate: { $ref: "#/components/schemas/Estimate" }
+    Price:
+      type: object
+      properties:
+        category:
+          {
+            type: string,
+            enum:
+              [
+                board,
+                back,
+                counter,
+                hinge,
+                slide,
+                sliding,
+                edge,
+                processing,
+                work,
+              ],
+          }
+        id: { type: string }
+        name: { type: string }
+        nameRU: { type: string }
+        unit: { type: string, enum: [sheet, length, m, pcs, set] }
+        cents: { type: integer, minimum: 1 }
+        areaMM2: { type: integer, description: Required for sheet unit }
+        lengthMM: { type: integer, description: Required for length unit }
+        source:
+          { type: string, description: HTTPS URL or empty for workshop price }
+        checked: { type: string, format: date }
+        approximate: { type: boolean }
+    ModuleTemplate:
+      type: object
+      properties:
+        id:
+          {
+            type: string,
+            enum: [base, upper, sink, drawers, tall, corner, wardrobe],
+          }
+        name: { type: string }
+        nameRU: { type: string }
+        width: { type: integer }
+        height: { type: integer }
+        depth: { type: integer }
+        shelves: { type: integer }
+        doors: { type: integer }
+        drawers: { type: integer }
+    Module:
+      type: object
+      properties:
+        id: { type: string }
+        template: { type: string }
+        width: { type: integer, minimum: 100, maximum: 3000 }
+        height: { type: integer, minimum: 100, maximum: 3200 }
+        depth: { type: integer, minimum: 100, maximum: 1200 }
+        shelves: { type: integer, minimum: 0, maximum: 20 }
+        doors: { type: integer, minimum: 0, maximum: 6 }
+        drawers: { type: integer, minimum: 0, maximum: 10 }
+        sliding: { type: boolean }
+        counter: { type: boolean }
+    Package:
+      type: object
+      properties:
+        id: { type: string, enum: [economy, standard, premium] }
+        name: { type: string }
+        nameRU: { type: string }
+        board: { type: string, description: Sheet Price ID }
+        facade: { type: string, description: Sheet Price ID }
+        hinge: { type: string, description: Per-piece Price ID }
+        slide: { type: string, description: Per-set Price ID }
+        counter: { type: string, description: Length Price ID }
+    Adjustment:
+      type: object
+      required: [label, cents, reason]
+      properties:
+        label: { type: string }
+        cents: { type: integer }
+        reason: { type: string, minLength: 1, maxLength: 1000 }
+    VariantInput:
+      type: object
+      properties:
+        id: { type: string, enum: [economy, standard, premium] }
+        modules:
+          {
+            type: array,
+            minItems: 1,
+            maxItems: 100,
+            items: { $ref: "#/components/schemas/Module" },
+          }
+        package: { $ref: "#/components/schemas/Package" }
+        deliveryCents: { type: integer, minimum: 0 }
+        discountCents: { type: integer, minimum: 0 }
+        adjustments:
+          {
+            type: array,
+            maxItems: 20,
+            items: { $ref: "#/components/schemas/Adjustment" },
+          }
+    Line:
+      type: object
+      properties:
+        label: { type: string }
+        labelRU: { type: string }
+        unit: { type: string }
+        quantity:
+          {
+            type: string,
+            description: "Decimal quantity, up to four fractional digits",
+          }
+        unitCents:
+          {
+            type: integer,
+            description: Rounded displayed unit rate; total uses exact rational rate,
+          }
+        totalCents: { type: integer }
+        priceId: { type: string }
+    Calculation:
+      type: object
+      properties:
+        input: { $ref: "#/components/schemas/VariantInput" }
+        lines: { type: array, items: { $ref: "#/components/schemas/Line" } }
+        costCents: { type: integer }
+        markupCents: { type: integer }
+        totalCents: { type: integer }
+        wasteBP: { type: integer }
+        markupBP: { type: integer }
+    Terms:
+      type: object
+      properties:
+        language: { type: string, enum: [uk, ru] }
+        leadTime: { type: string, maxLength: 200 }
+        payment: { type: string, maxLength: 1000 }
+        validDays: { type: integer, minimum: 1, maximum: 365 }
+        note: { type: string, maxLength: 4000 }
+    Settings:
+      type: object
+      properties:
+        version: { type: integer }
+        workshop: { type: string }
+        phone: { type: string }
+        email: { type: string }
+        address: { type: string }
+        details: { type: string }
+        wasteBP: { type: integer, minimum: 0, maximum: 10000 }
+        markupBP: { type: integer, minimum: 0, maximum: 50000 }
+        rangeBP: { type: integer, minimum: 0, maximum: 9000 }
+        prices: { type: array, items: { $ref: "#/components/schemas/Price" } }
+        templates:
+          {
+            type: array,
+            items: { $ref: "#/components/schemas/ModuleTemplate" },
+          }
+        packages:
+          {
+            type: array,
+            minItems: 3,
+            maxItems: 3,
+            items: { $ref: "#/components/schemas/Package" },
+          }
+        telegramChat: { type: string }
+        telegramEnabled: { type: boolean }
+    Event:
+      type: object
+      properties:
+        at: { type: string, format: date-time }
+        actor: { type: string }
+        text: { type: string }
+        textRU: { type: string }
+    Photo:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        mime: { type: string }
+    Order:
+      type: object
+      properties:
+        demo: { type: boolean, description: Explicit portfolio sample; absent for regular orders }
+        id: { type: string }
+        number: { type: integer }
+        version: { type: integer }
+        name: { type: string }
+        phone: { type: string }
+        email: { type: string }
+        language: { type: string, enum: [uk, ru] }
+        brief: { $ref: "#/components/schemas/Brief" }
+        estimate: { $ref: "#/components/schemas/Estimate" }
+        status: { $ref: "#/components/schemas/Status" }
+        assignee: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        events: { type: array, items: { $ref: "#/components/schemas/Event" } }
+        photos: { type: array, items: { $ref: "#/components/schemas/Photo" } }
+        revision: { type: integer }
+        variants:
+          { type: array, items: { $ref: "#/components/schemas/Calculation" } }
+    Revision:
+      type: object
+      properties:
+        id: { type: string }
+        number: { type: integer }
+        orderId: { type: string }
+        createdAt: { type: string, format: date-time }
+        actor: { type: string }
+        formulaVersion: { type: string }
+        settings: { $ref: "#/components/schemas/Settings" }
+        order: { $ref: "#/components/schemas/Order" }
+        variants:
+          { type: array, items: { $ref: "#/components/schemas/Calculation" } }
+        terms: { $ref: "#/components/schemas/Terms" }
